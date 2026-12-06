@@ -159,6 +159,8 @@ jobs:
                   print(fmt.format(*[v[:w] for v, w in zip(vals, widths)]))
           PY
 
+
+
      # - name: Apply Verified Infrastructure (Writes State to s3://finops-core-platform-tfstate-acme-cloud-org)
      #   if: (github.ref == 'refs/heads/main' && github.event_name == 'push') || github.event_name == 'workflow_dispatch'
      #   env:
