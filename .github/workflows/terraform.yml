@@ -37,6 +37,9 @@ jobs:
     needs: security_and_compliance_gate
     runs-on: ubuntu-latest
     environment: production-approval-required
+    permissions:
+      id-token: write   # Grants permission to request the AWS OIDC JWT
+      contents: read    # Required so actions/checkout@v4 can clone the repo
     defaults:
       run:
         working-directory: infra/environments/prod
