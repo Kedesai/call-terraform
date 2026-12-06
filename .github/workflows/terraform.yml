@@ -66,6 +66,22 @@ jobs:
           echo "$PAYLOAD" | base64 -d | jq '{sub, aud, iss, repository, repository_owner}'
 
       - uses: actions/checkout@v4
+      - name: Print Exact OIDC Claims
+        working-directory: .
+        run: |
+          TOKEN=$(curl -sH "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://amazonaws.com" | jq -r .value)
+          PAYLOAD=$(echo "$TOKEN" | cut -d'.' -f2)
+          MOD=$((${#PAYLOAD} % 4))
+          if [ $MOD -eq 2 ]; then PAYLOAD="${PAYLOAD}=="; elif [ $MOD -eq 3 ]; then PAYLOAD="${PAYLOAD}="; fi
+          echo "$PAYLOAD" | base64 -d | jq '{sub, aud, iss, repository, repository_owner}'
+
+      - name: Configure AWS Credentials via OIDC Federation
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+          role-skip-session-tagging: true
+
       - name: Configure AWS Credentials via OIDC Federation
         uses: aws-actions/configure-aws-credentials@v4
         with:
