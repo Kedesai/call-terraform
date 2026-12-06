@@ -42,7 +42,7 @@ jobs:
       contents: read    # Required so actions/checkout@v4 can clone the repo
     defaults:
       run:
-        working-directory: infra/environments/prod
+        working-directory: Deployments/dev
     steps:
       - name: Print Exact OIDC Claims
         run: |
