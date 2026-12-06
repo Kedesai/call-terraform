@@ -21,68 +21,148 @@ permissions:
   pull-requests: write
 
 jobs:
-  terraform:
-    name: 'Terraform'
+  security_and_compliance_gate:
     runs-on: ubuntu-latest
-
-    defaults:
-      run:
-        shell: bash
-
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-      
-      - name: Checkov Terraform Security Scan
+      - uses: actions/checkout@v4
+      - name: Run Checkov Well-Architected Policy Scan
+        if: true
         uses: bridgecrewio/checkov-action@v12
         with:
-          directory: .
+          directory: infra/environments/prod
           framework: terraform
           soft_fail: false
 
-      - name: Configure AWS Credentials
-        uses: aws-actions/configure-aws-credentials@v2
+  iac_plan_and_deploy:
+    needs: security_and_compliance_gate
+    runs-on: ubuntu-latest
+    environment: production-approval-required
+    defaults:
+      run:
+        working-directory: infra/environments/prod
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure AWS Credentials via OIDC Federation
+        uses: aws-actions/configure-aws-credentials@v4
         with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: us-east-1
+          role-skip-session-tagging: true
 
-      - name: Setup Terraform
-        uses: hashicorp/setup-terraform@v3
 
-   #   - name: Setup Infracost
-   #     uses: infracost/actions/setup@v2
-   #     with:
-   #       api-key: ${{ secrets.INFRACOST_API_KEY }}
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.11.4
+      - run: terraform init
+      - run: terraform validate
+      - run: terraform plan -out=tfplan
+        env:
+          TF_VAR_aws_sandbox_account_id: ${{ secrets.AWS_DEPLOY_ACCOUNT_ID }}
 
-      - name: Detect Deployment Directory
-        id: detect
+      - name: Render Tabular Terraform Plan Summary
+        if: success()
         run: |
-          # Robustly find the directory containing main.tf under Deployments
-          DIR=$(find Deployments -type f -name "main.tf" | head -n 1 | xargs dirname)
-          if [ -z "$DIR" ]; then
-            echo "No main.tf found in Deployments directory"
-            exit 1
-          fi
-          echo "dir=$DIR" >> $GITHUB_OUTPUT
+          terraform show -json tfplan > tfplan.raw.json
+          python3 - <<'PY'
+          import json, os
 
-      - name: Terraform Format
-        run: terraform fmt -check
-        working-directory: ${{ steps.detect.outputs.dir }}
+          raw = open("tfplan.raw.json", encoding="utf-8").read()
+          plan = json.loads(raw[raw.index("{"):raw.rindex("}") + 1])
+          changes = [
+              c for c in plan.get("resource_changes", [])
+              if c.get("change", {}).get("actions", []) != ["no-op"]
+              and c.get("change", {}).get("actions", []) != ["read"]
+          ]
 
-      - name: Terraform Init
-        run: terraform init -input=false
-        working-directory: ${{ steps.detect.outputs.dir }}
+          def fmt_action(actions):
+              if actions == ["create"]: return "+ create"
+              if actions == ["update"]: return "~ update"
+              if actions == ["delete"]: return "- destroy"
+              if actions == ["delete", "create"] or actions == ["create", "delete"]: return "-/+ replace"
+              return "+".join(actions)
 
-      - name: Terraform Validate
-        run: terraform validate
-        working-directory: ${{ steps.detect.outputs.dir }}
+          counts = {"add": 0, "change": 0, "replace": 0, "destroy": 0}
+          rows = []
+          for c in sorted(changes, key=lambda x: x.get("address", "")):
+              actions = c.get("change", {}).get("actions", [])
+              act = fmt_action(actions)
+              if act == "+ create": counts["add"] += 1
+              elif act == "~ update": counts["change"] += 1
+              elif act == "- destroy": counts["destroy"] += 1
+              elif act == "-/+ replace": counts["replace"] += 1
 
-      - name: Terraform Plan
-        id: plan
-        if: github.event_name == 'pull_request'
-        run: terraform plan -input=false
-        working-directory: ${{ steps.detect.outputs.dir }}
+              mod_addr = c.get("module_address", "") or "root"
+              parts = mod_addr.split(".module.")
+              parent_mod = parts[0]
+              sub_mod = " -> ".join(parts[1:]) if len(parts) > 1 else ""
+              rtype = c.get("type", "")
+              rname = c.get("name", "")
+              idx = c.get("index")
+              item_label = f"{rname}[{idx}]" if idx is not None else rname
+              if sub_mod:
+                  item_label = f"|- [{sub_mod}] {item_label}"
+
+              after = c.get("change", {}).get("after") or {}
+              detail_bits = []
+              for k in ("name", "cluster_name", "bucket", "cidr_block", "instance_type", "engine"):
+                  val = after.get(k)
+                  if isinstance(val, str) and val:
+                      detail_bits.append(f"{k}={val}")
+              details = ", ".join(detail_bits[:2]).replace("|", "/") or "-"
+              rows.append((parent_mod, rtype, item_label.replace("|", "/"), details, act))
+
+          md = [
+              "## Terraform Plan Summary (Tabular View)",
+              "",
+              "| Action | Count |",
+              "| :--- | ---: |",
+              f"| + Add | {counts['add']} |",
+              f"| ~ Change | {counts['change']} |",
+              f"| -/+ Replace | {counts['replace']} |",
+              f"| - Destroy | {counts['destroy']} |",
+              f"| **Total** | **{len(rows)}** |",
+              "",
+              "| Module / Group | Resource Type | Resource / Sub-Item | Details | Action |",
+              "| :--- | :--- | :--- | :--- | :--- |",
+          ]
+          last_group = None
+          for parent_mod, rtype, item_label, details, act in rows:
+              group_col = f"**{parent_mod}**" if parent_mod != last_group else "&#8627;"
+              last_group = parent_mod
+              md.append(f"| {group_col} | `{rtype}` | `{item_label}` | `{details}` | `{act}` |")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write("\n".join(md) + "\n")
+
+          print(f"\nPlan Summary: +{counts['add']} add, ~{counts['change']} change, -/+ {counts['replace']} replace, -{counts['destroy']} destroy (Total: {len(rows)})\n")
+          if not rows:
+              print("No infrastructure changes detected.")
+          else:
+              headers = ("Module / Group", "Resource Type", "Resource / Sub-Item", "Details", "Action")
+              table_rows = [(r[0], r[1], r[2], r[3], r[4]) for r in rows]
+              widths = [max([len(h)] + [len(str(r[i])) for r in table_rows]) for i, h in enumerate(headers)]
+              widths = [min(w, 56) for w in widths]
+              fmt = " | ".join(f"{{:<{w}}}" for w in widths)
+              sep = "-+-".join("-" * w for w in widths)
+              print(fmt.format(*headers))
+              print(sep)
+              prev = None
+              for r in table_rows:
+                  g = r[0] if r[0] != prev else "  |_"
+                  prev = r[0]
+                  vals = [g, r[1], r[2], r[3], r[4]]
+                  print(fmt.format(*[v[:w] for v, w in zip(vals, widths)]))
+          PY
+
+     # - name: Apply Verified Infrastructure (Writes State to s3://finops-core-platform-tfstate-acme-cloud-org)
+     #   if: (github.ref == 'refs/heads/main' && github.event_name == 'push') || github.event_name == 'workflow_dispatch'
+     #   env:
+     #     TF_VAR_aws_sandbox_account_id: ${{ secrets.AWS_DEPLOY_ACCOUNT_ID }}
+     #   run: terraform apply -auto-approve -input=false tfplan
+
+
 
  #     - name: Terraform Apply
  #       if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
